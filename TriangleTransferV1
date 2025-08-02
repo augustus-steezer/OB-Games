@@ -1,0 +1,510 @@
+/* eslint-disable */
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  StyleSheet,
+  Text,
+  View,
+  TouchableOpacity,
+  SafeAreaView,
+  Modal,
+  Dimensions,
+  Animated,
+  PanResponder,
+  Easing,
+  Image,                  // ← NEW
+} from 'react-native';
+import { Audio } from 'expo-av';
+
+const { width, height } = Dimensions.get('window');
+
+//──────────────────────────────────────────────────────────
+//  CONSTANTS
+//──────────────────────────────────────────────────────────
+const MODES  = ['Competition', 'Practice'];
+const LEVELS = ['Beginner', 'Intermediate', 'Advanced', 'Expert'];
+const HANDS  = ['Left', 'Right'];
+
+// Map LEVELS → difficulty params
+const DIFFICULTIES = {
+  Beginner:     { gripZone: 80,  fallSpeed: 0.4,  platformColor: '#88c' },
+  Intermediate: { gripZone: 60,  fallSpeed: 0.8,  platformColor: '#8c8' },
+  Advanced:     { gripZone: 40,  fallSpeed: 1.2,  platformColor: '#c88' },
+  Expert:       { gripZone: 20,  fallSpeed: 1.6,  platformColor: '#cc8' },
+};
+
+// Audio
+const AUDIO_COUNTDOWN = require('./assets/countdown.mp3');
+const AUDIO_GAMEOVER  = require('./assets/gameover.mp3');
+const AUDIO_ERROR     = require('./assets/error.mp3');
+const AUDIO_SUCCESS   = require('./assets/success.mp3');
+const AUDIO_CLICK     = require('./assets/click.mp3');
+
+// Hook graphic – save your reference image to ./assets/hook.png (or adjust path)
+const HOOK_IMG = require('./assets/hook.png');
+
+//──────────────────────────────────────────────────────────
+//  GAME CANVAS COMPONENT – with visible hook
+//──────────────────────────────────────────────────────────
+function GameCanvas({ level, onSuccess, onError }) {
+  const { gripZone, fallSpeed, platformColor } = DIFFICULTIES[level];
+
+  // geometry
+  const startX = width * 0.1;
+  const endX   = width * 0.75;
+  const platY  = height * 0.55;
+
+  // animated refs
+  const triPos  = useRef(new Animated.ValueXY({ x: startX, y: platY - 50 })).current;
+  const hookPos = useRef(new Animated.ValueXY({ x: -100,  y: -100 })).current;
+  const spinVal = useRef(new Animated.Value(0)).current;
+  const [holding, setHolding] = useState(false);
+
+  // reset helper
+  const resetTriangle = () => {
+    triPos.setValue({ x: startX, y: platY - 50 });
+    hookPos.setValue({ x: -100, y: -100 });
+    spinVal.setValue(0);
+  };
+
+  // spin loop while holding
+  useEffect(() => {
+    let loop;
+    if (holding) {
+      loop = Animated.loop(
+        Animated.timing(spinVal, {
+          toValue: 1,
+          duration: 1000,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        }),
+      ).start();
+    } else {
+      spinVal.stopAnimation();
+      spinVal.setValue(0);
+    }
+    return () => loop && loop.stop();
+  }, [holding]);
+
+  // gestures
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onPanResponderGrant: (_, g) => {
+        hookPos.setValue({ x: g.moveX, y: g.moveY });
+        const { x, y } = triPos.__getValue();
+        if (Math.abs(g.moveX - x) < gripZone && Math.abs(g.moveY - y) < gripZone) {
+          setHolding(true);
+        }
+      },
+      onPanResponderMove: (_, g) => {
+        hookPos.setValue({ x: g.moveX, y: g.moveY });
+        if (holding) {
+          triPos.setValue({ x: g.moveX, y: g.moveY });
+          spinVal.setValue((g.moveX % 360) / 360);
+        }
+      },
+      onPanResponderRelease: (_, g) => {
+        hookPos.setValue({ x: -100, y: -100 });
+        if (!holding) return;
+        setHolding(false);
+        const { x } = triPos.__getValue();
+        if (Math.abs(x - endX) < gripZone) {
+          // success
+          Animated.timing(triPos, {
+            toValue: { x: endX, y: platY - 50 },
+            duration: 150,
+            useNativeDriver: true,
+          }).start(() => {
+            onSuccess();
+            resetTriangle();
+          });
+        } else {
+          // drop / error
+          Animated.timing(triPos, {
+            toValue: { x, y: height + 150 },
+            duration: 800 / fallSpeed,
+            easing: Easing.quad,
+            useNativeDriver: true,
+          }).start(() => {
+            onError();
+            resetTriangle();
+          });
+        }
+      },
+    })
+  ).current;
+
+  const spin = spinVal.interpolate({ inputRange: [0, 1], outputRange: ['0rad', '6.283rad'] });
+
+  return (
+    <View style={canvasStyles.container}>
+      {/* Platforms */}
+      <View style={[canvasStyles.platform, { left: startX - 40, top: platY, backgroundColor: platformColor }]} />
+      <View style={[canvasStyles.platform, { left: endX   - 40, top: platY, backgroundColor: platformColor }]} />
+
+      {/* Hook */}
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          canvasStyles.hook,
+          { transform: [{ translateX: hookPos.x }, { translateY: hookPos.y }] },
+        ]}
+      >
+        <Image source={HOOK_IMG} style={canvasStyles.hookImg} />
+      </Animated.View>
+
+      {/* Triangle */}
+      <Animated.View
+        {...panResponder.panHandlers}
+        style={[
+          canvasStyles.triangle,
+          { transform: [{ translateX: triPos.x }, { translateY: triPos.y }, { rotate: spin }] },
+        ]}
+      />
+
+      {/* HUD */}
+      <Text style={canvasStyles.hud}>{level}</Text>
+    </View>
+  );
+}
+
+//──────────────────────────────────────────────────────────
+//  MAIN APP
+//──────────────────────────────────────────────────────────
+export default function App() {
+  // ── State
+  const [screen, setScreen]   = useState('MainMenu');
+  const [mode, setMode]       = useState('Competition');
+  const [levelIndex, setLevelIndex] = useState(0);
+  const [handIndex,  setHandIndex]  = useState(0);
+
+  const [countdown, setCountdown] = useState(3);
+  const [timer,     setTimer]     = useState(0);
+  const [errors,    setErrors]    = useState(0);
+  const [left,      setLeft]      = useState(5);  // triangles remaining
+
+  const [highScores, setHighScores] = useState({});
+
+  const countdownRef = useRef(null);
+  const timerRef     = useRef(null);
+
+  // ── Audio refs
+  const [sCount, sSetCount]   = useState(null);
+  const [sOver,  sSetOver]    = useState(null);
+  const [sErr,   sSetErr]     = useState(null);
+  const [sSucc,  sSetSucc]    = useState(null);
+  const [sClk,   sSetClk]     = useState(null);
+
+  //─────────────────── AUDIO PRELOAD
+  useEffect(() => {
+    Audio.Sound.createAsync(AUDIO_COUNTDOWN).then(({ sound }) => sSetCount(sound));
+    Audio.Sound.createAsync(AUDIO_GAMEOVER ).then(({ sound }) => sSetOver(sound));
+    Audio.Sound.createAsync(AUDIO_ERROR    ).then(({ sound }) => sSetErr(sound));
+    Audio.Sound.createAsync(AUDIO_SUCCESS  ).then(({ sound }) => sSetSucc(sound));
+    Audio.Sound.createAsync(AUDIO_CLICK    ).then(({ sound }) => sSetClk(sound));
+    return () => {
+      sCount && sCount.unloadAsync();
+      sOver  && sOver.unloadAsync();
+      sErr   && sErr.unloadAsync();
+      sSucc  && sSucc.unloadAsync();
+      sClk   && sClk.unloadAsync();
+    };
+  }, []);
+
+  //─────────────────── COUNTDOWN
+  useEffect(() => {
+    if (screen !== 'Countdown') return;
+    setCountdown(3);
+    countdownRef.current = setInterval(() => {
+      setCountdown(prev => {
+        sCount?.replayAsync();
+        if (prev <= 1) {
+          clearInterval(countdownRef.current);
+          setScreen('Game');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(countdownRef.current);
+  }, [screen]);
+
+  //─────────────────── GAME TIMER
+  useEffect(() => {
+    if (screen !== 'Game') return;
+    setTimer(0);
+    timerRef.current = setInterval(() => setTimer(t => t + 1), 1000);
+    return () => clearInterval(timerRef.current);
+  }, [screen]);
+
+  //─────────────────── LEVEL COMPLETE
+  useEffect(() => {
+    if (screen === 'Game' && left === 0) {
+      clearInterval(timerRef.current);
+      const key   = `${mode}-${LEVELS[levelIndex]}`;
+      const score = timer + errors * 5;
+      setHighScores(p => ({ ...p, [key]: Math.min(p[key] || Infinity, score) }));
+      setScreen('LevelEnd');
+      sOver?.replayAsync();
+    }
+  }, [left]);
+
+  //─────────────────── CALLBACKS FROM CANVAS
+  const onSuccess = () => {
+    setLeft(x => x - 1);
+    sSucc?.replayAsync();
+  };
+  const onError = () => {
+    setErrors(e => e + 1);
+    sErr?.replayAsync();
+  };
+
+  //─────────────────── UI SCREENS
+  const MainMenu = () => (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>TOP DOC SURGEON</Text>
+      <TouchableOpacity style={styles.button} onPress={() => { setScreen('Selection'); sClk?.replayAsync(); }}>
+        <Text style={styles.buttonText}>Play Triangle Transfer</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.button} onPress={() => { setScreen('Settings'); sClk?.replayAsync(); }}>
+        <Text style={styles.buttonText}>Settings</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.button} onPress={() => { setScreen('Leaderboard'); sClk?.replayAsync(); }}>
+        <Text style={styles.buttonText}>Leaderboard</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+
+  const Selection = () => (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>Triangle Transfer</Text>
+      {/* Mode */}
+      <View style={styles.row}>
+        <Text style={styles.label}>Mode:</Text>
+        {MODES.map(m => (
+          <TouchableOpacity
+            key={m}
+            style={[styles.option, mode===m && styles.optionActive]}
+            onPress={() => { setMode(m); sClk?.replayAsync(); }}>
+            <Text>{m}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      {/* Level */}
+      <View style={styles.row}>
+        <Text style={styles.label}>Level:</Text>
+        {LEVELS.map((lvl, idx) => (
+          <TouchableOpacity
+            key={lvl}
+            style={[
+              styles.option,
+              idx===levelIndex && styles.optionActive,
+              mode==='Competition' && styles.optionDisabled,
+            ]}
+            disabled={mode==='Competition'}
+            onPress={() => { setLevelIndex(idx); sClk?.replayAsync(); }}>
+            <Text>{lvl}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      {/* Hand */}
+      <View style={styles.row}>
+        <Text style={styles.label}>Hand:</Text>
+        {HANDS.map((h, idx) => (
+          <TouchableOpacity
+            key={h}
+            style={[
+              styles.option,
+              idx===handIndex && styles.optionActive,
+              mode==='Competition' && styles.optionDisabled,
+            ]}
+            disabled={mode==='Competition'}
+            onPress={() => { setHandIndex(idx); sClk?.replayAsync(); }}>
+            <Text>{h}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <TouchableOpacity style={styles.playButton} onPress={() => { setLeft(5); setErrors(0); setScreen('Countdown'); sClk?.replayAsync(); }}>
+        <Text style={styles.playButtonText}>Start</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.navButton} onPress={() => { setScreen('MainMenu'); sClk?.replayAsync(); }}>
+        <Text style={styles.navText}>Main Menu</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+
+  const Settings = () => (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>Settings</Text>
+      <TouchableOpacity style={styles.navButton} onPress={() => { setScreen('MainMenu'); sClk?.replayAsync(); }}>
+        <Text style={styles.navText}>Back</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+
+  const Leaderboard = () => (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>Leaderboard</Text>
+      {['Competition','Practice'].map(m => (
+        <View key={m} style={styles.leaderboardSection}>
+          <Text style={styles.subtitle}>{m}</Text>
+          {LEVELS.map(lvl => {
+            const key = `${m}-${lvl}`;
+            return <Text key={key} style={styles.scoreLine}>{lvl}: {highScores[key] ?? '-'}</Text>;
+          })}
+        </View>
+      ))}
+      <TouchableOpacity style={styles.navButton} onPress={() => { setScreen('MainMenu'); sClk?.replayAsync(); }}>
+        <Text style={styles.navText}>Back</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+
+  const Countdown = () => (
+    <View style={styles.fullscreenCenter}>
+      <Text style={styles.countdownText}>{countdown}</Text>
+    </View>
+  );
+
+  const Game = () => (
+    <SafeAreaView style={styles.container}>
+      <View style={styles.statusBar}>
+        <Text>Mode: {mode}</Text>
+        <Text>{LEVELS[levelIndex]} / {HANDS[handIndex]}</Text>
+        <Text>Errors: {errors}</Text>
+        <Text>Time: {timer}s</Text>
+        <Text>Left: {left}</Text>
+      </View>
+
+      <GameCanvas level={LEVELS[levelIndex]} onSuccess={onSuccess} onError={onError} />
+
+      <View style={styles.controlRow}>
+        {mode==='Practice' && (
+          <TouchableOpacity style={styles.controlButton} onPress={() => { clearInterval(timerRef.current); setScreen('Pause'); sClk?.replayAsync(); }}>
+            <Text>Pause</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    </SafeAreaView>
+  );
+
+  const Pause = () => (
+    <Modal transparent animationType="slide">
+      <View style={styles.pauseOverlay}>
+        <Text style={styles.title}>Paused</Text>
+        <TouchableOpacity style={styles.button} onPress={() => { setScreen('Game'); sClk?.replayAsync(); }}>
+          <Text>Resume</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.button} onPress={() => { setScreen('MainMenu'); sClk?.replayAsync(); }}>
+          <Text>Main Menu</Text>
+        </TouchableOpacity>
+      </View>
+    </Modal>
+  );
+
+  const LevelEnd = () => {
+    const lastComp = mode==='Competition' && levelIndex===LEVELS.length-1;
+    const lastPract= mode==='Practice' && levelIndex===LEVELS.length-1;
+    const key      = `${mode}-${LEVELS[levelIndex]}`;
+    const score    = timer + errors*5;
+    return (
+      <SafeAreaView style={styles.container}>
+        <Text style={styles.title}>Level Complete!</Text>
+        <Text>Score: {score}s</Text>
+        <Text>High Score: {highScores[key]}s</Text>
+
+        {mode==='Competition' && !lastComp && (
+          <TouchableOpacity style={styles.button} onPress={() => { setLevelIndex(i=>i+1); setLeft(5); setErrors(0); setScreen('Countdown'); sClk?.replayAsync(); }}>
+            <Text>Continue</Text>
+          </TouchableOpacity>
+        )}
+
+        {mode==='Practice' && !lastPract && (
+          <TouchableOpacity style={styles.button} onPress={() => { setLevelIndex(i=>i+1); setLeft(5); setErrors(0); setScreen('Countdown'); sClk?.replayAsync(); }}>
+            <Text>Next Level</Text>
+          </TouchableOpacity>
+        )}
+
+        <TouchableOpacity style={styles.button} onPress={() => {
+          setErrors(0); setLeft(5);
+          setScreen(lastComp||lastPract ? 'MainMenu' : 'GameOver');
+          sClk?.replayAsync();
+        }}>
+          <Text>{mode==='Competition' && !lastComp ? 'Game Over' :
+                 mode==='Practice'    && !lastPract ? 'Play Again' : 'Main Menu'}</Text>
+        </TouchableOpacity>
+      </SafeAreaView>
+    );
+  };
+
+  const GameOver = () => (
+    <SafeAreaView style={styles.container}>
+      <Text style={styles.title}>Game Over!</Text>
+      <TouchableOpacity style={styles.button} onPress={() => { setLevelIndex(0); setLeft(5); setErrors(0); setScreen('Countdown'); sClk?.replayAsync(); }}>
+        <Text>Start Over</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.navButton} onPress={() => { setScreen('MainMenu'); sClk?.replayAsync(); }}>
+        <Text style={styles.navText}>Main Menu</Text>
+      </TouchableOpacity>
+    </SafeAreaView>
+  );
+
+  //─────────────────── NAV SWITCH
+  switch (screen) {
+    case 'MainMenu':   return <MainMenu />;
+    case 'Selection':  return <Selection />;
+    case 'Settings':   return <Settings />;
+    case 'Leaderboard':return <Leaderboard />;
+    case 'Countdown':  return <Countdown />;
+    case 'Game':       return <Game />;
+    case 'Pause':      return <Pause />;
+    case 'LevelEnd':   return <LevelEnd />;
+    case 'GameOver':   return <GameOver />;
+    default:           return null;
+  }
+}
+
+//──────────────────────────────────────────────────────────
+//  STYLES
+//──────────────────────────────────────────────────────────
+const styles = StyleSheet.create({
+  container:{ flex:1, justifyContent:'center', alignItems:'center', padding:20, backgroundColor:'#f5f5f5'},
+  title:     { fontSize:28,fontWeight:'bold',marginBottom:20 },
+  subtitle:  { fontSize:20,marginBottom:10 },
+  button:    { backgroundColor:'#88f',padding:12,marginTop:12,borderRadius:8,width:'80%',alignItems:'center'},
+  buttonText:{ color:'#fff',fontSize:16 },
+  navButton: { marginTop:10 },
+  navText:   { color:'#008',textDecorationLine:'underline' },
+  row:       { flexDirection:'row',alignItems:'center',marginBottom:12 },
+  label:     { marginRight:8,fontSize:16 },
+  option:    { padding:8,backgroundColor:'#eee',marginHorizontal:4,borderRadius:4 },
+  optionActive:{ backgroundColor:'#8f8' },
+  optionDisabled:{ opacity:0.5 },
+  playButton:{ backgroundColor:'#4a4',padding:16,borderRadius:8,marginTop:20,width:'60%',alignItems:'center'},
+  playButtonText:{ color:'#fff',fontSize:18,fontWeight:'bold' },
+  statusBar: { flexDirection:'row',justifyContent:'space-around',width:'100%',paddingVertical:10,backgroundColor:'#ddd' },
+  controlRow:{ flexDirection:'row',justifyContent:'center',width:'100%',marginBottom:20 },
+  controlButton:{ backgroundColor:'#f88',padding:12,borderRadius:8,width:90,alignItems:'center',marginHorizontal:6 },
+  fullscreenCenter:{ flex:1,justifyContent:'center',alignItems:'center',backgroundColor:'#000'},
+  countdownText:{ fontSize:96,color:'#fff' },
+  pauseOverlay:{ flex:1,justifyContent:'center',alignItems:'center',backgroundColor:'rgba(0,0,0,0.7)' },
+  leaderboardSection:{ marginVertical:10,alignItems:'flex-start' },
+  scoreLine:{ fontSize:16 },
+});
+
+// Canvas-specific styling
+const canvasStyles = StyleSheet.create({
+  container:{ flex:1,width:'100%',height:'100%',backgroundColor:'#eef' },
+  platform: { position:'absolute',width:80,height:16,borderRadius:8,top:height*0.5,
+              shadowColor:'#000',shadowOpacity:0.3,shadowRadius:3,elevation:3 },
+  triangle: { position:'absolute',width:0,height:0,borderLeftWidth:24,borderRightWidth:24,borderBottomWidth:42,
+              borderLeftColor:'transparent',borderRightColor:'transparent',borderBottomColor:'#ff6a5c',
+              shadowColor:'#333',shadowOpacity:0.4,shadowRadius:2,elevation:2 },
+  hud:{ position:'absolute',top:15,left:15,fontSize:14,fontWeight:'600',color:'#333' },
+
+  /* ── NEW hook styles ─────────────────────────── */
+  hook:{ position:'absolute',width:60,height:60,marginLeft:-30,marginTop:-10,zIndex:5 },
+  hookImg:{ width:'100%',height:'100%',resizeMode:'contain' },
+});
+
+
